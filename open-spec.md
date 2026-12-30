@@ -1,9 +1,9 @@
 # Open Spec — AI Engineering Manager Layer (AEML)
 
-Version: 0.1.0
-Status: Draft
+Version: 0.2.0
+Status: Active Reference Implementation (see alignment matrix below)
 Platform: Mobile-first (iOS, Android, Responsive Web)
-License: Open Specification (implementation agnostic)
+License: MIT License (reference implementation) / Open Specification
 
 ---
 
@@ -648,3 +648,23 @@ AEML evolves from a pull request review tool into an Engineering Intelligence Pl
 It becomes the operational layer connecting developers, repositories, CI/CD, architecture, production risk, and organizational knowledge into a single engineering management system.
 
 Rather than asking whether code “looks good,” AEML continuously answers whether a change is ready for production from the perspective of an entire engineering organization.
+
+---
+
+## Implementation Alignment Matrix (v0.2.0)
+
+| Spec Capability | Status | Notes |
+| --- | --- | --- |
+| Diff Analyzer (file/line extraction) | Implemented | Unified diff parser extracts real file paths and added line numbers in `server/roleReviewEngine.ts`. |
+| AST Analyzer (static rules) | Partial | Deterministic heuristic ruleset covers security/infra/architecture anti-patterns; full `ts.createSourceFile` AST walker tracked in `ROADMAP.md`. |
+| Role Review Engine (Backend, Security, Infra CTOs) | Implemented | Server-side Gemini (`gemini-helium`) structured JSON review with deterministic offline fallback. |
+| Decision Synthesizer (`BLOCK > HOLD > APPROVE`) | Implemented | Deterministic verdict aggregation with automated unit tests in `tests/engine.test.ts`. |
+| Configurable Risk Engine (0–100) | Implemented | Persisted `severityWeights` (LOW/MEDIUM/HIGH/CRITICAL) with bounds validation and RBAC. |
+| Continuous Engineering Memory | Implemented | Persists ADRs, incidents, ownerships, past PRs, and override logs atomically to `.data/aeml_db.json`; creation APIs and UI forms live. |
+| Multi-Repository Blast Radius | Implemented | Dependency graph computes downstream impacted services and factors criticality into risk score. |
+| Mobile-First Dashboard, PR Inspector, Ledger, Spec | Implemented | Full dark mode, interactive alerts drawer, custom diff sandbox, server-side ledger search/filter/export. |
+| Audited Manual Overrides | Implemented | Enforces `override_block` RBAC, requires written justification, logs to persistent override ledger. |
+| CI/CD Enforcement (GitHub Actions) | Implemented | Reusable gatekeeper workflow with least-privilege permissions and blast-radius PR comments. |
+| Live VCS OAuth / Webhooks / Cloud DB | Planned | Tracked in `ROADMAP.md`. |
+| Extra Reviewer Plugins (QA, Privacy, SRE, etc.) | Planned | Tracked in `ROADMAP.md`. |
+

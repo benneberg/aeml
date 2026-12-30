@@ -1,90 +1,102 @@
 # Architecture & Design
 
-This document details the software architecture, data flow, integrations, and deployment model of AEML.
+This document describes the implemented software architecture, data flow, persistence model, API surface, security boundaries, and deployment model of AEML.
 
 ---
 
 ## 1. System Components
-AEML uses a full-stack architecture designed for responsive performance and high-fidelity rendering:
 
+```text
+┌──────────────────────────────────────────────────────────┐
+│                  Client SPA (React 19)                   │
+│  - Vite 6, Tailwind CSS v4, Lucide Icons, Recharts       │
+│  - Mobile-first viewport (src/App.tsx + 5 view modules)  │
+└────────────────────────────┬─────────────────────────────┘
+                             │ JSON over HTTP (/api/*)
+                             ▼
+┌──────────────────────────────────────────────────────────┐
+│                 Server (Express 4 / Node 22)             │
+│  - server.ts: HTTP controllers, RBAC checks, metrics     │
+│  - server/roleReviewEngine.ts: Diff parser, rules, LLM   │
+│  - server/engineeringMemory.ts: ADRs, incidents, graph   │
+│  - server/persistenceAdapter.ts: Atomic JSON disk store  │
+└────────────────────────────┬─────────────────────────────┘
+                             │
+                             ▼
+                    .data/aeml_db.json
 ```
-┌────────────────────────────────────────────────────────┐
-│                      Client (SPA)                      │
-│  - React, Tailwind, Lucide Icons, Recharts, Motion     │
-└───────────────────────────┬────────────────────────────┘
-                            │ (JSON over HTTP)
-                            ▼
-┌────────────────────────────────────────────────────────┐
-│                   Server (Express)                     │
-│  - server.ts: HTTP Route Controllers                   │
-│  - server/roleReviewEngine.ts: LLM + Simulation Layer  │
-│  - server/engineeringMemory.ts: ADR + Incident Memory  │
-└────────────────────────────────────────────────────────┘
-```
 
-- **Client App (`src/App.tsx`)**: Renders a mobile-first viewport using an iOS mock device frame. Coordinates view state among the Dashboard, active Pull Request Sandbox, Audit History Logs, and Governance Spec Sheets.
-- **Server Application (`server.ts`)**: Runs on Node.js using tsx in dev. In production, it is bundled by esbuild to a single CommonJS file (`dist/server.cjs`) and executed natively via node to achieve fast startup times.
-- **Role Review Engine (`server/roleReviewEngine.ts`)**: Core logic module defining prompts, system instructions, and schema validation structures for Gemini LLM orchestration.
-- **Engineering Memory Layer (`server/engineeringMemory.ts`)**: Holds simulated repository governance indexes, ADR records, and past production incident briefs. Supports token/search filtering.
-
-*Confidence: High*
+### Module Responsibilities
+- **Client App (`src/App.tsx`)**: Manages active tab state (`dashboard`, `reviews`, `history`, `spec`), universal dark mode, toast notifications, alerts drawer, RBAC session, and API synchronization.
+- **UI Views (`src/components/`)**:
+  - `DashboardView.tsx`: Executive metrics, dynamic trend visualization, alerts shortcut, service dependency summary, and repository health list.
+  - `PullRequestView.tsx`: PR queue, custom diff sandbox scanner, multi-role council inspector, blast-radius/ADR correlation display, interactive diff viewer, and RBAC-guarded manual override modal.
+  - `HistoryView.tsx`: Server-side paginated/searchable/filterable review ledger, detail modal, and JSON/CSV export.
+  - `SpecView.tsx`: Dynamic severity weight policy editor, live Engineering Memory explorer with ADR/incident creation forms, decision synthesis flow, and synced roadmap.
+  - `AuthModal.tsx`: RBAC persona switcher and VCS handle connection UI (never stores raw personal access tokens on disk).
+- **Shared Domain Types (`src/types.ts`)**: Single source of truth for client/server contracts (`Repository`, `PullRequest`, `PullRequestDecision`, `RoleReview`, `Issue`, `ArchitecturalDecision`, `IncidentHistory`, `ServiceOwnership`, `OverrideAuditLog`, `BlastRadiusImpact`, `ExecutiveMetrics`, `UserProfile`).
+- **Role Review Engine (`server/roleReviewEngine.ts`)**:
+  - Parses unified git diffs (`diff --git`, `+++`, `@@`) to recover real file paths and line numbers.
+  - Orchestrates structured JSON reviews via `@google/genai` (`gemini-helium`) when `GEMINI_API_KEY` is configured.
+  - Executes a comprehensive deterministic offline static analyzer with ADR and incident correlation whenever no API key is configured or the LLM request fails.
+- **Engineering Memory (`server/engineeringMemory.ts`)**: Stores service ownerships, dependency graph, ADRs, post-mortem incidents, past PR review decisions, and manual override audit logs. Computes cross-repository blast radius.
+- **Persistence Adapter (`server/persistenceAdapter.ts`)**: Atomic disk persistence (`.data/aeml_db.json.tmp` written and renamed to `.data/aeml_db.json`) so state survives restarts without partial-write corruption.
 
 ---
 
 ## 2. Core Data Flow
-The primary data flow for Pull Request analysis:
 
+```text
+[Developer submits queued PR or custom unified git diff]
+                         │
+                         ▼
+         [POST /api/reviews/analyze (server.ts)]
+                         │
+                         ├─► Load Engineering Memory & Dependency Graph
+                         ├─► Compute Cross-Repository Blast Radius
+                         ▼
+        [roleReviewEngine.reviewPullRequest()]
+         ├─► Parse diff hunks (files, added lines, line numbers)
+         ├─► Has GEMINI_API_KEY? ─► Query gemini-helium with JSON schema
+         └─► Offline / Fallback  ─► Deterministic rules + ADR/incident correlation
+                         │
+                         ▼
+           [Decision Synthesis & Risk Scoring]
+         ├─► Any BLOCK ─► BLOCK
+         ├─► Else any HOLD ─► HOLD
+         ├─► Else ─► APPROVE
+         └─► Weighted issue sum × blast-radius factor (capped 0–100)
+                         │
+                         ▼
+   [Persist review, PR status, alerts atomically to .data/aeml_db.json]
+                         │
+                         ▼
+          [Return structured PullRequestDecision]
 ```
-[Developer submits Git Diff]
-             │
-             ▼
-[POST /api/reviews/analyze (server.ts)]
-             │
-             ▼
-[roleReviewEngine.reviewPullRequest()]
- ├─► (Has API Key?) ─► Yes ─► Query Gemini with role prompts and schema
- └─► (Offline Mode)  ─► No  ─► Parse AST code signatures using heuristics
-             │
-             ▼
-[synthesizeReviewVerdict()]
- ├─► Parse role verdicts (APPROVE, HOLD, BLOCK)
- ├─► Priority evaluation: Any BLOCK -> BLOCK; any HOLD -> HOLD; else APPROVE
- └─► Calculate normalized risk score: low (3), medium (10), high (20), critical (40)
-             │
-             ▼
-[Append generated review to history ledger]
-             │
-             ▼
-[Return decision payload to client]
-```
 
-*Source of Truth: In-memory arrays on the server (simulating transactional database engines).*
-
-*Confidence: High*
+*Source of Truth: Atomic local JSON store (`.data/aeml_db.json`) behind `PersistenceAdapter`.*
 
 ---
 
-## 3. Integrations
-- **AI Models**: Integrates the `@google/genai` TypeScript SDK, referencing the `gemini-3.5-flash` model for fast, structured JSON generation with complete schema definitions.
-- **Local Dev / Production Bundlers**: Standardized compiler setup featuring esbuild and vite.
-
-*Confidence: High*
+## 3. Security Boundaries
+- **Server-Side AI Proxy**: `GEMINI_API_KEY` is read exclusively in `server.ts` and never exposed to client bundles.
+- **RBAC Enforcement**: `POST /api/config` requires `modify_weights` permission; `POST /api/pull-requests/:id/verdict` requires `override_block` permission and a non-empty justification reason recorded in the override audit log.
+- **Input Validation**: Config weights are bounded (`1–100`), review payloads are size-limited and validated, and raw VCS tokens are never persisted or echoed back.
+- **No `eval` / Raw HTML Injection**: Diff lines and descriptions are rendered strictly via escaped React JSX bindings.
 
 ---
 
 ## 4. Deployment Model
-AEML is deployed using Dockerized containers running on **Cloud Run**.
-- **Static Asset Serving**: The production server mounts static asset paths from `dist/` and falls back to index.html to support React SPA routes.
-- **Network Routing**: Binds strictly to port `3000` on interface `0.0.0.0` as required for reverse-proxy routing.
-
-*Confidence: High*
+- **Development**: `npm run dev` (`tsx server.ts`) mounts Vite middleware on port `3000`.
+- **Production**: `npm run build` compiles the client to `dist/` and bundles `server.ts` into `dist/server.cjs` via `esbuild`.
+- **Container**: Multi-stage `Dockerfile` (`node:22-alpine`) runs as non-root `node` user under `dumb-init`, binding strictly to `0.0.0.0:3000`.
+- **CI/CD**:
+  - `.github/workflows/ci.yml`: Runs `npm run lint`, `npm test`, `npm run build`, `npm audit`, and Docker build verification.
+  - `.github/workflows/aeml-governance.yml`: Reusable PR gatekeeper calling `/api/reviews/analyze` and posting council comments with least-privilege `permissions`.
 
 ---
 
-## 5. Risks & System Failures
-- **Risk**: In-memory state reset on container cold starts.
-- **Mitigation**: Introduce a persistent storage driver (Firestore).
-- **Risk**: Missing `GEMINI_API_KEY` prevents LLM operation.
-- **Mitigation**: The system detects missing keys and falls back to a high-fidelity AST heuristic parser automatically, maintaining a functional UI.
-
-*Confidence: High*
+## 5. Known Limitations & Mitigations
+- **Single-Instance JSON Store**: Atomic file storage is durable for single-container deployments but not suited for multi-replica horizontal scaling. *Next step*: implement a Firestore or PostgreSQL adapter behind `PersistenceAdapter`.
+- **Heuristic Static Analysis vs. Full Compiler AST**: Offline mode uses unified-diff hunk parsing and regex/pattern rules rather than a full TypeScript Compiler API AST walker. *Next step*: integrate `ts.createSourceFile` and language-specific AST plugins.
+- **Simulated Auth Provider**: Persona switching models RBAC without live GitHub/GitLab OAuth token exchange or signed sessions. *Next step*: integrate real OAuth 2.0 callback verification and webhook HMAC validation.

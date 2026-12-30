@@ -1,56 +1,60 @@
-import { PullRequestDecision, RoleReview, Issue } from "../src/types";
+import type {
+  ArchitecturalDecision,
+  BlastRadiusImpact,
+  IncidentHistory,
+  MemoryOverview,
+  MemorySearchResults,
+  OverrideAuditLog,
+  PullRequestDecision,
+  ServiceOwnership,
+  Severity
+} from "../src/types";
 import { persistenceAdapter } from "./persistenceAdapter";
-
-export interface ServiceOwnership {
-  repo: string;
-  teamOwner: string;
-  criticality: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
-  dependencies: string[];
-}
-
-export interface ArchitecturalDecision {
-  id: string;
-  repo: string;
-  title: string;
-  description: string;
-  decision: string;
-  rationale: string;
-  timestamp: string;
-}
-
-export interface IncidentHistory {
-  id: string;
-  repo: string;
-  title: string;
-  severity: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
-  description: string;
-  resolution: string;
-  timestamp: string;
-}
 
 export interface MemoryQueryContext {
   ownership?: ServiceOwnership;
   incidents: IncidentHistory[];
   adrList: ArchitecturalDecision[];
   pastPRs: PullRequestDecision[];
+  blastRadius: BlastRadiusImpact;
 }
 
-class EngineeringMemory {
+const CRITICALITY_MULTIPLIER: Record<Severity, number> = {
+  LOW: 1.0,
+  MEDIUM: 1.05,
+  HIGH: 1.15,
+  CRITICAL: 1.25
+};
+
+export class EngineeringMemory {
   private serviceOwnerships: Map<string, ServiceOwnership> = new Map();
   private architecturalDecisions: ArchitecturalDecision[] = [];
   private incidentHistories: IncidentHistory[] = [];
   private pastPRs: PullRequestDecision[] = [];
+  private overrideLogs: OverrideAuditLog[] = [];
 
-  constructor() {
+  constructor(private readonly persist: boolean = true) {
     this.seedInitialData();
-    const stored = persistenceAdapter.load();
-    if (stored && Array.isArray(stored.pastPRs) && stored.pastPRs.length > 0) {
-      this.pastPRs = stored.pastPRs;
+    if (this.persist) {
+      const stored = persistenceAdapter.load();
+      if (stored) {
+        if (Array.isArray(stored.pastPRs) && stored.pastPRs.length > 0) {
+          this.pastPRs = stored.pastPRs;
+        }
+        if (Array.isArray(stored.architecturalDecisions) && stored.architecturalDecisions.length > 0) {
+          this.architecturalDecisions = stored.architecturalDecisions;
+        }
+        if (Array.isArray(stored.incidentHistories) && stored.incidentHistories.length > 0) {
+          this.incidentHistories = stored.incidentHistories;
+        }
+        if (Array.isArray(stored.overrideLogs)) {
+          this.overrideLogs = stored.overrideLogs;
+        }
+      }
     }
   }
 
-  private seedInitialData() {
-    // Seed Service Ownerships
+  private seedInitialData(): void {
     const ownerships: ServiceOwnership[] = [
       {
         repo: "auth-service",
@@ -68,7 +72,7 @@ class EngineeringMemory {
         repo: "gateway-router",
         teamOwner: "Core Traffic & Platform",
         criticality: "HIGH",
-        dependencies: ["auth-service"]
+        dependencies: ["auth-service", "notification-hub"]
       },
       {
         repo: "notification-hub",
@@ -79,7 +83,6 @@ class EngineeringMemory {
     ];
     ownerships.forEach(o => this.serviceOwnerships.set(o.repo, o));
 
-    // Seed Architectural Decisions (ADRs)
     this.architecturalDecisions = [
       {
         id: "ADR-04",
@@ -119,7 +122,6 @@ class EngineeringMemory {
       }
     ];
 
-    // Seed Incident Histories
     this.incidentHistories = [
       {
         id: "INCIDENT-AUTH-09",
@@ -141,7 +143,6 @@ class EngineeringMemory {
       }
     ];
 
-    // Seed historical PR review decisions
     this.pastPRs = [
       {
         id: "rev-101",
@@ -158,7 +159,8 @@ class EngineeringMemory {
         infrastructureCTO: { verdict: "APPROVE", reasoning: "Low performance penalty. Uses cached client.", concerns: [], suggestedActions: [], confidence: 85 },
         issues: [
           { file: "billing.ts", line: 42, severity: "LOW", source: "Static Analysis", category: "API Evolution", description: "Deprecated Stripe config argument." }
-        ]
+        ],
+        analysisMode: "static-fallback"
       },
       {
         id: "rev-102",
@@ -174,116 +176,199 @@ class EngineeringMemory {
         securityCTO: { verdict: "BLOCK", reasoning: "Container root socket access exposes host control path.", concerns: ["Docker root socket mounting", "Container security parameters missing"], suggestedActions: ["Avoid mounting docker.sock", "Run container as non-root user"], confidence: 98 },
         infrastructureCTO: { verdict: "HOLD", reasoning: "Memory limit configuration too low for standard runtime buffer.", concerns: ["OOM risk in Peak workloads"], suggestedActions: ["Set memory limit to at least 512MB"], confidence: 92 },
         issues: [
-          { file: "Dockerfile", line: 12, severity: "CRITICAL", source: "Security AST", category: "Authentication", description: "Bypasses normal container permission isolation." },
+          { file: "Dockerfile", line: 12, severity: "CRITICAL", source: "Security AST", category: "Container Security", description: "Bypasses normal container permission isolation.", adrRef: "ADR-01" },
           { file: "docker-compose.yml", line: 18, severity: "HIGH", source: "Rule Engine", category: "Memory", description: "Unbounded resource usage risk." }
-        ]
+        ],
+        analysisMode: "static-fallback",
+        violatedAdrs: ["ADR-01"]
       }
     ];
   }
 
-  // Retrieve contextual engineering records based on target repo
+  /**
+   * Traverses the reverse dependency graph (BFS) to find all services impacted when `repo` changes.
+   */
+  public computeBlastRadius(repo: string): BlastRadiusImpact {
+    const normalizedRepo = repo.trim();
+    const ownership = this.serviceOwnerships.get(normalizedRepo);
+    const criticality: Severity = ownership?.criticality ?? "MEDIUM";
+
+    const impactedSet = new Set<string>();
+    const queue: string[] = [normalizedRepo];
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const [candidateRepo, candidateMeta] of this.serviceOwnerships.entries()) {
+        if (
+          candidateRepo !== normalizedRepo &&
+          !impactedSet.has(candidateRepo) &&
+          candidateMeta.dependencies.includes(current)
+        ) {
+          impactedSet.add(candidateRepo);
+          queue.push(candidateRepo);
+        }
+      }
+    }
+
+    const impactedRepos = Array.from(impactedSet);
+    const baseMultiplier = CRITICALITY_MULTIPLIER[criticality] ?? 1.0;
+    const fanoutBonus = Math.min(impactedRepos.length * 0.08, 0.24);
+    const riskMultiplier = Number((baseMultiplier + fanoutBonus).toFixed(2));
+
+    const summary =
+      impactedRepos.length > 0
+        ? `Changes to ${normalizedRepo} (${criticality}) may propagate to ${impactedRepos.join(", ")}.`
+        : `${normalizedRepo} (${criticality}) has no registered downstream service dependents.`;
+
+    return {
+      sourceRepo: normalizedRepo,
+      criticality,
+      impactedRepos,
+      riskMultiplier,
+      summary
+    };
+  }
+
   public getContext(repo: string): MemoryQueryContext {
     const ownership = this.serviceOwnerships.get(repo);
     const incidents = this.incidentHistories.filter(i => i.repo === repo);
     const adrList = this.architecturalDecisions.filter(a => a.repo === repo);
     const pastPRs = this.pastPRs.filter(p => p.repo === repo);
+    const blastRadius = this.computeBlastRadius(repo);
 
+    return { ownership, incidents, adrList, pastPRs, blastRadius };
+  }
+
+  public getOverview(): MemoryOverview {
     return {
-      ownership,
-      incidents,
-      adrList,
-      pastPRs
+      ownerships: Array.from(this.serviceOwnerships.values()),
+      adrList: [...this.architecturalDecisions],
+      incidents: [...this.incidentHistories],
+      overrideLogs: [...this.overrideLogs]
     };
   }
 
-  // Get ALL past PRs
   public getAllPastPRs(): PullRequestDecision[] {
-    return this.pastPRs;
+    return [...this.pastPRs];
   }
 
-  // Store newly processed PR details in Engineering Memory
-  public recordPR(record: PullRequestDecision) {
+  public getOverrideLogs(): OverrideAuditLog[] {
+    return [...this.overrideLogs];
+  }
+
+  public recordPR(record: PullRequestDecision): void {
     this.pastPRs.unshift(record);
-    const current = persistenceAdapter.load() || {};
-    persistenceAdapter.save({
-      ...current,
-      pastPRs: this.pastPRs
-    });
+    if (this.persist) {
+      persistenceAdapter.update({ pastPRs: this.pastPRs });
+    }
   }
 
-  // Store new incident details in Engineering Memory
-  public recordIncident(incident: IncidentHistory) {
+  public recordIncident(incident: IncidentHistory): void {
     this.incidentHistories.unshift(incident);
+    if (this.persist) {
+      persistenceAdapter.update({ incidentHistories: this.incidentHistories });
+    }
   }
 
-  // Store new ADR in Engineering Memory
-  public recordADR(adr: ArchitecturalDecision) {
+  public recordADR(adr: ArchitecturalDecision): void {
     this.architecturalDecisions.unshift(adr);
+    if (this.persist) {
+      persistenceAdapter.update({ architecturalDecisions: this.architecturalDecisions });
+    }
   }
 
-  // Search through all of engineering memory using query keyword
-  public searchMemory(query: string): any {
-    const q = query.toLowerCase();
-    const matchedPRs = this.pastPRs.filter(p => p.title.toLowerCase().includes(q) || p.executiveSummary.toLowerCase().includes(q));
-    const matchedIncidents = this.incidentHistories.filter(i => i.title.toLowerCase().includes(q) || i.description.toLowerCase().includes(q));
-    const matchedAdrs = this.architecturalDecisions.filter(a => a.title.toLowerCase().includes(q) || a.decision.toLowerCase().includes(q));
-
-    return {
-      matchedPRs,
-      matchedIncidents,
-      matchedAdrs
-    };
+  public recordOverride(log: OverrideAuditLog): void {
+    this.overrideLogs.unshift(log);
+    if (this.persist) {
+      persistenceAdapter.update({ overrideLogs: this.overrideLogs });
+    }
   }
 
-  // Format contextual memory as a robust markdown text block for injection in Gemini LLM prompts
+  public searchMemory(query: string): MemorySearchResults {
+    const q = query.trim().toLowerCase();
+    const ownerships = Array.from(this.serviceOwnerships.values());
+
+    if (!q) {
+      return {
+        matchedPRs: [...this.pastPRs],
+        matchedIncidents: [...this.incidentHistories],
+        matchedAdrs: [...this.architecturalDecisions],
+        matchedOwnerships: ownerships
+      };
+    }
+
+    const matchedPRs = this.pastPRs.filter(
+      p =>
+        p.title.toLowerCase().includes(q) ||
+        p.repo.toLowerCase().includes(q) ||
+        p.executiveSummary.toLowerCase().includes(q)
+    );
+    const matchedIncidents = this.incidentHistories.filter(
+      i =>
+        i.id.toLowerCase().includes(q) ||
+        i.title.toLowerCase().includes(q) ||
+        i.repo.toLowerCase().includes(q) ||
+        i.description.toLowerCase().includes(q) ||
+        i.resolution.toLowerCase().includes(q)
+    );
+    const matchedAdrs = this.architecturalDecisions.filter(
+      a =>
+        a.id.toLowerCase().includes(q) ||
+        a.title.toLowerCase().includes(q) ||
+        a.repo.toLowerCase().includes(q) ||
+        a.decision.toLowerCase().includes(q) ||
+        a.rationale.toLowerCase().includes(q)
+    );
+    const matchedOwnerships = ownerships.filter(
+      o =>
+        o.repo.toLowerCase().includes(q) ||
+        o.teamOwner.toLowerCase().includes(q) ||
+        o.dependencies.some(d => d.toLowerCase().includes(q))
+    );
+
+    return { matchedPRs, matchedIncidents, matchedAdrs, matchedOwnerships };
+  }
+
   public formatContextForLLM(repo: string): string {
     const ctx = this.getContext(repo);
     let output = `=== ENGINEERING GOVERNANCE MEMORY FOR REPOSITORY: [${repo}] ===\n\n`;
 
-    // 1. Service Ownership & Complexity Metadata
     if (ctx.ownership) {
       output += `### Service Ownership & Criticality Profile:\n`;
       output += `- **Team Owner**: ${ctx.ownership.teamOwner}\n`;
       output += `- **Service Criticality Level**: ${ctx.ownership.criticality}\n`;
-      output += `- **Downstream Dependencies**: ${ctx.ownership.dependencies.join(", ") || "None"}\n\n`;
+      output += `- **Direct Dependencies**: ${ctx.ownership.dependencies.join(", ") || "None"}\n`;
+      output += `- **Downstream Blast Radius**: ${ctx.blastRadius.impactedRepos.join(", ") || "None"} (Multiplier: ${ctx.blastRadius.riskMultiplier}x)\n\n`;
     } else {
-      output += `### Service Ownership: Unspecified. Treat as general standard microservice.\n\n`;
+      output += `### Service Ownership: Unspecified. Treat as standard microservice.\n\n`;
     }
 
-    // 2. Architectural Decisions (ADR Alignment Rules)
     output += `### Active Architectural Decisions (ADR Rules):\n`;
     if (ctx.adrList.length === 0) {
-      output += `* No specific ADR policies found for this repository. Use standard secure engineering guidelines.\n\n`;
+      output += `* No specific ADR policies found for this repository.\n\n`;
     } else {
       ctx.adrList.forEach(adr => {
-        output += `- **${adr.id}: ${adr.title}**\n`;
-        output += `  * Decision: ${adr.decision}\n`;
-        output += `  * Rationale: ${adr.rationale}\n`;
+        output += `- **${adr.id}: ${adr.title}**\n  * Decision: ${adr.decision}\n  * Rationale: ${adr.rationale}\n`;
       });
       output += `\n`;
     }
 
-    // 3. Historical Incident Registers (Regression Warnings)
-    output += `### Historical Post-Mortem & Incident Reports (Vulnerability Regressions):\n`;
+    output += `### Historical Post-Mortem & Incident Reports:\n`;
     if (ctx.incidents.length === 0) {
-      output += `* No previous outages or security incidents recorded for this microservice. Ensure changes do not introduce new regressions.\n\n`;
+      output += `* No previous incidents recorded for this repository.\n\n`;
     } else {
       ctx.incidents.forEach(inc => {
-        output += `- **${inc.id}: ${inc.title}** (${inc.severity} Severity)\n`;
-        output += `  * Description: ${inc.description}\n`;
-        output += `  * Enforcement Action Taken: ${inc.resolution}\n`;
+        output += `- **${inc.id}: ${inc.title}** (${inc.severity})\n  * Description: ${inc.description}\n  * Resolution: ${inc.resolution}\n`;
       });
       output += `\n`;
     }
 
-    // 4. Past Pull Requests & Historical Decision Records
-    output += `### Precedent Decisions Ledger (Past Pull Request Outcomes):\n`;
+    output += `### Precedent Decisions Ledger:\n`;
     if (ctx.pastPRs.length === 0) {
-      output += `* No previous audit decisions registered in memory.\n\n`;
+      output += `* No previous audit decisions registered.\n\n`;
     } else {
       ctx.pastPRs.slice(0, 5).forEach(pr => {
-        output += `- PR: "${pr.title}" (Verdict: **${pr.verdict}**, Risk: ${pr.riskScore}/100, Compiled: ${new Date(pr.timestamp).toLocaleDateString()})\n`;
-        output += `  * Executive Verdict Summary: "${pr.executiveSummary}"\n`;
+        output += `- PR: "${pr.title}" (Verdict: **${pr.verdict}**, Risk: ${pr.riskScore}/100)\n  * Summary: "${pr.executiveSummary}"\n`;
       });
       output += `\n`;
     }

@@ -1,25 +1,27 @@
 # AEML Governance Platform - Project Rules & Idioms
 
 ## 1. Stack & Runtime
-- Language: TypeScript 5.7+ (Strict Mode enabled).
-- Runtime: Node.js 22 (ESM/CJS hybrid, bundling via esbuild + Vite).
-- Client: React 18, Tailwind CSS, Lucide React icons, Recharts for data visualizations.
-- Server: Express.js with JSON body parsing and static SPA fallback routing.
+- Language: TypeScript 5.8 (Strict check via `tsc --noEmit`).
+- Runtime: Node.js 22 LTS (ESM source, CJS production server bundle via esbuild + Vite 6).
+- Client: React 19, Tailwind CSS v4, Lucide React icons, Recharts, Motion.
+- Server: Express 4 with JSON body parsing, RBAC enforcement, and SPA static fallback.
+- Testing: Native `node:test` + `node:assert/strict` executed via `tsx --test tests/*.test.ts`.
 
 ## 2. TypeScript & Code Quality
 - Never use `any` when a specific interface, generic, or union type is known.
-- All domain interfaces must be defined and centralized in `src/types.ts`.
-- Always prefer named exports over default exports for utility modules and components.
-- Keep components modular: extract sub-components from primary views.
+- All shared domain interfaces live in `src/types.ts`.
+- Keep components modular and support both Light and Dark themes (`darkMode`).
+- Never use `window.alert()` or `window.open()`; use non-blocking inline banners, toasts, or modals.
 
 ## 3. Server & Architecture Security
 - API endpoints must always precede Vite/SPA wildcard static handlers.
-- Never expose API keys (such as `GEMINI_API_KEY`) to the browser client; proxy all requests through `/api/*` endpoints.
-- Ensure all mutations persist to disk via `server/persistenceAdapter.ts` using safe atomic writes.
-- Listen exclusively on host `0.0.0.0` and port `3000` to support container and ingress reverse proxies.
+- Never expose API keys (such as `GEMINI_API_KEY`) to the browser client; proxy all Gemini requests through `/api/*` endpoints.
+- Never persist or echo raw VCS personal access tokens.
+- Enforce RBAC permissions and input bounds on mutating endpoints (`/api/config`, `/api/pull-requests/:id/verdict`).
+- Persist mutations via `server/persistenceAdapter.ts` using atomic temp-file + rename writes.
+- Listen exclusively on host `0.0.0.0` and port `3000`.
 
 ## 4. UI & React Guidelines
-- Strictly use Tailwind CSS utility classes; avoid inline styles or standalone `.css` files.
-- All icons must be imported directly from `lucide-react`.
-- When animating or transitioning views, use `motion` from `motion/react`.
-- Support seamless Dark Mode styling using `darkMode` state and Tailwind dark variants.
+- Use Tailwind CSS utility classes (`@import "tailwindcss";` in `src/index.css`). Avoid inline styles or extra CSS files.
+- Import icons from `lucide-react`.
+- Render untrusted diff strings and descriptions strictly as escaped JSX text.

@@ -1,14 +1,29 @@
 import fs from "fs";
 import path from "path";
+import type {
+  ArchitecturalDecision,
+  IncidentHistory,
+  OverrideAuditLog,
+  PullRequest,
+  PullRequestDecision,
+  Repository,
+  SeverityWeights,
+  SystemAlert
+} from "../src/types";
 
 const DATA_DIR = path.join(process.cwd(), ".data");
 const DB_FILE = path.join(DATA_DIR, "aeml_db.json");
+const DB_TMP_FILE = path.join(DATA_DIR, "aeml_db.json.tmp");
 
 export interface StoredState {
-  pastPRs?: any[];
-  mockPRs?: any[];
-  repositories?: any[];
-  globalSeverityWeights?: Record<string, number>;
+  pastPRs?: PullRequestDecision[];
+  mockPRs?: PullRequest[];
+  repositories?: Repository[];
+  alerts?: SystemAlert[];
+  architecturalDecisions?: ArchitecturalDecision[];
+  incidentHistories?: IncidentHistory[];
+  overrideLogs?: OverrideAuditLog[];
+  globalSeverityWeights?: SeverityWeights;
 }
 
 export class PersistenceAdapter {
@@ -16,7 +31,7 @@ export class PersistenceAdapter {
     this.ensureDirectoryExists();
   }
 
-  private ensureDirectoryExists() {
+  private ensureDirectoryExists(): void {
     try {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -30,8 +45,7 @@ export class PersistenceAdapter {
     try {
       if (fs.existsSync(DB_FILE)) {
         const raw = fs.readFileSync(DB_FILE, "utf-8");
-        const parsed = JSON.parse(raw);
-        console.log("AEML Persistence: Loaded state from persistent JSON store.");
+        const parsed = JSON.parse(raw) as StoredState;
         return parsed;
       }
     } catch (err) {
@@ -40,13 +54,35 @@ export class PersistenceAdapter {
     return null;
   }
 
-  public save(state: StoredState) {
+  /**
+   * Atomically persist state by writing to a temp file and renaming over the target DB file.
+   */
+  public save(state: StoredState): void {
     try {
       this.ensureDirectoryExists();
-      fs.writeFileSync(DB_FILE, JSON.stringify(state, null, 2), "utf-8");
+      const serialized = JSON.stringify(state, null, 2);
+      fs.writeFileSync(DB_TMP_FILE, serialized, "utf-8");
+      fs.renameSync(DB_TMP_FILE, DB_FILE);
     } catch (err) {
       console.error("AEML Persistence: Error writing state to disk:", err);
+      try {
+        if (fs.existsSync(DB_TMP_FILE)) {
+          fs.unlinkSync(DB_TMP_FILE);
+        }
+      } catch {
+        // Ignore cleanup failure
+      }
     }
+  }
+
+  /**
+   * Safely merge partial state updates into disk storage atomically.
+   */
+  public update(patch: Partial<StoredState>): StoredState {
+    const current = this.load() ?? {};
+    const next: StoredState = { ...current, ...patch };
+    this.save(next);
+    return next;
   }
 }
 

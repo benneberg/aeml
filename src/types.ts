@@ -1,3 +1,13 @@
+export type Verdict = "APPROVE" | "HOLD" | "BLOCK";
+export type Severity = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+
+export interface SeverityWeights {
+  LOW: number;
+  MEDIUM: number;
+  HIGH: number;
+  CRITICAL: number;
+}
+
 export interface Repository {
   id: string;
   name: string;
@@ -21,18 +31,28 @@ export interface PullRequest {
 export interface Issue {
   file: string;
   line: number;
-  severity: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+  severity: Severity;
   source: string;
   category: string;
   description: string;
+  adrRef?: string;
+  incidentRef?: string;
 }
 
 export interface RoleReview {
-  verdict: "APPROVE" | "HOLD" | "BLOCK";
+  verdict: Verdict;
   reasoning: string;
   concerns: string[];
   suggestedActions: string[];
   confidence: number;
+}
+
+export interface BlastRadiusImpact {
+  sourceRepo: string;
+  criticality: Severity;
+  impactedRepos: string[];
+  riskMultiplier: number;
+  summary: string;
 }
 
 export interface PullRequestDecision {
@@ -42,13 +62,19 @@ export interface PullRequestDecision {
   repo: string;
   author: string;
   riskScore: number;
-  verdict: "APPROVE" | "HOLD" | "BLOCK";
+  verdict: Verdict;
   timestamp: string;
   executiveSummary: string;
   backendCTO: RoleReview;
   securityCTO: RoleReview;
   infrastructureCTO: RoleReview;
   issues: Issue[];
+  analysisMode?: "gemini" | "static-fallback";
+  blastRadius?: BlastRadiusImpact;
+  violatedAdrs?: string[];
+  incidentRegressions?: string[];
+  overriddenBy?: string;
+  overrideReason?: string;
 }
 
 export interface SystemAlert {
@@ -57,6 +83,14 @@ export interface SystemAlert {
   message: string;
   timestamp: string;
   repo: string;
+  prId?: string;
+  dismissed?: boolean;
+}
+
+export interface TrendPoint {
+  name: string;
+  risk: number;
+  compliance: number;
 }
 
 export interface ExecutiveMetrics {
@@ -66,7 +100,64 @@ export interface ExecutiveMetrics {
   incidentRateReduction: number;
   governanceComplianceRate: number;
   activePRsCount: number;
+  totalReviewsCount: number;
+  blockedReviewsCount: number;
+  overridesCount: number;
   repositoryMetrics: Repository[];
+  recentTrend: TrendPoint[];
+}
+
+export interface ServiceOwnership {
+  repo: string;
+  teamOwner: string;
+  criticality: Severity;
+  dependencies: string[];
+}
+
+export interface ArchitecturalDecision {
+  id: string;
+  repo: string;
+  title: string;
+  description: string;
+  decision: string;
+  rationale: string;
+  timestamp: string;
+}
+
+export interface IncidentHistory {
+  id: string;
+  repo: string;
+  title: string;
+  severity: Severity;
+  description: string;
+  resolution: string;
+  timestamp: string;
+}
+
+export interface OverrideAuditLog {
+  id: string;
+  prId: string;
+  repo: string;
+  previousStatus: string;
+  newStatus: string;
+  reason: string;
+  actorUsername: string;
+  actorRole: string;
+  timestamp: string;
+}
+
+export interface MemoryOverview {
+  ownerships: ServiceOwnership[];
+  adrList: ArchitecturalDecision[];
+  incidents: IncidentHistory[];
+  overrideLogs: OverrideAuditLog[];
+}
+
+export interface MemorySearchResults {
+  matchedPRs: PullRequestDecision[];
+  matchedIncidents: IncidentHistory[];
+  matchedAdrs: ArchitecturalDecision[];
+  matchedOwnerships: ServiceOwnership[];
 }
 
 export interface UserProfile {
@@ -81,4 +172,3 @@ export interface UserProfile {
   organization: string;
   permissions: string[];
 }
-
